@@ -37,6 +37,15 @@ test('searches advanced settings, previews, saves, and restores a previous revis
 
 test('uses folder and file pickers at mobile width', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 })
+  await page.route('**/api/settings/paths/check', async (route) => {
+    const response = await route.fetch()
+    const data = await response.json()
+    if (route.request().postDataJSON().field === 'model_dir') {
+      data.writable = false
+      data.warning = 'ワーカー側のマウントと権限を確認してください。'
+    }
+    await route.fulfill({ response, json: data })
+  })
   await page.goto('/?view=settings')
   await expect(page.getByRole('combobox', { name: '設定カテゴリ' })).toBeVisible()
   const search = page.getByRole('searchbox', { name: '設定を検索' })
@@ -49,6 +58,7 @@ test('uses folder and file pickers at mobile width', async ({ page }) => {
   await expect(folders.getByRole('navigation', { name: 'パスのパンくず' })).toContainText('nested')
   await folders.getByRole('button', { name: 'パスを検証' }).click()
   await expect(folders.getByText(/空き容量/)).toBeVisible()
+  await expect(folders.getByText('ワーカー側のマウントと権限を確認してください。')).toBeVisible()
   await folders.getByRole('button', { name: 'このパスを選択' }).click()
   await expect(page.getByRole('textbox', { name: 'モデルキャッシュ', exact: true })).toHaveValue(/\/settings-pick\/nested$/)
 
@@ -128,4 +138,31 @@ test('applies saved settings and waits for the API to reconnect', async ({ page 
   await expect(banner.getByText('API への再接続を待っています…')).toBeVisible()
   await expect(banner.getByText('設定の適用が完了しました。')).toBeVisible()
   await expect(banner.getByText('再起動が必要な変更があります')).toHaveCount(0)
+})
+
+test('keeps manual model entry available with or without a model catalog', async ({ page }) => {
+  let available = true
+  await page.route('**/api/settings/models', (route) => route.fulfill({
+    json: available ? { items: [{ id: 'generic-vision' }] } :
+      { items: [], warning: 'モデル一覧を取得できませんでした。モデル ID を手入力してください。' },
+  }))
+  await page.goto('/?view=settings')
+  await page.getByRole('searchbox', { name: '設定を検索' }).fill('vlm.openai')
+  await page.getByRole('textbox', { name: 'エンドポイント URL', exact: true }).fill('https://models.example.test/v1')
+  const model = page.getByRole('textbox', { name: 'モデル', exact: true })
+  const list = page.getByRole('button', { name: 'モデル一覧を取得' })
+  await model.fill('first-manual')
+  await list.click()
+  const dialog = page.getByRole('dialog', { name: 'モデル一覧' })
+  await expect(dialog.getByRole('button', { name: 'generic-vision' })).toBeVisible()
+  await expect(dialog.getByText(/画像入力|画像対応|USD/)).toHaveCount(0)
+  await dialog.getByRole('button', { name: '手入力に戻る' }).click()
+  await expect(model).toHaveValue('first-manual')
+
+  available = false
+  await list.click()
+  await expect(page.getByRole('alert')).toContainText('モデル ID を手入力してください')
+  await expect(dialog).toHaveCount(0)
+  await model.fill('second-manual')
+  await expect(model).toHaveValue('second-manual')
 })

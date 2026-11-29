@@ -132,7 +132,7 @@ def _validate(raw: str, kinds: tuple[DecisionKind, ...], ml: MLSettings) -> Deci
     return result
 
 
-def endpoint(config: OpenAISettings) -> SplitResult:
+def endpoint(config: OpenAISettings, *, models: bool = False) -> SplitResult:
     try:
         url = config.base_url.get_secret_value().strip()
         parsed = urlsplit(url)
@@ -145,11 +145,14 @@ def endpoint(config: OpenAISettings) -> SplitResult:
             or parsed.fragment
             or not url.isascii()
             or any(char.isspace() or ord(char) < 32 for char in url)
-            or not config.model.strip()
+            or (not models and not config.model.strip())
         ):
             raise ValueError
         _ = parsed.port
         path = parsed.path.rstrip("/")
+        if models:
+            path = path.removesuffix("/chat/completions") + "/models"
+            return parsed._replace(path=path)
         if not path.endswith("/chat/completions"):
             if not re.search(r"/v[0-9]+$", path):
                 path += "/v1"
@@ -403,8 +406,7 @@ class OpenAIProvider:
             raise ProviderError("storage_unavailable") from None
 
     def models(self) -> list[dict]:
-        target = endpoint(self.config)
-        target = target._replace(path=target.path.removesuffix("/chat/completions") + "/models")
+        target = endpoint(self.config, models=True)
         try:
             self._initialize()
             slots = tuple(f"request-{slot}.lock" for slot in range(self.config.concurrency))
@@ -424,6 +426,7 @@ class OpenAIProvider:
         ):
             raise ProviderError("models_unavailable") from None
 
+        key = os.environ.get("PHOTOCULL_VLM_API_KEY", "")
         results = []
         seen = set()
         for item in items:
@@ -432,7 +435,10 @@ class OpenAIProvider:
             name = item.get("id")
             if (
                 not isinstance(name, str)
-                or not re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z.:_/@+-]{0,255}", name)
+                or not 1 <= len(name) <= 256
+                or not name.isprintable()
+                or name != name.strip()
+                or (key and key in name)
                 or name in seen
             ):
                 continue
@@ -441,22 +447,28 @@ class OpenAIProvider:
             modalities = (
                 architecture.get("input_modalities") if isinstance(architecture, dict) else None
             )
+            model = {"id": name}
+            if (
+                isinstance(modalities, list)
+                and modalities
+                and all(isinstance(modality, str) for modality in modalities)
+            ):
+                model["vision"] = "image" in modalities
             pricing = item.get("pricing")
             prices: dict[str, str] = {}
             if isinstance(pricing, dict):
                 for kind in ("prompt", "completion", "image", "request"):
-                    value = str(pricing.get(kind, ""))
-                    if re.fullmatch(
+                    raw = pricing.get(kind)
+                    if not isinstance(raw, (str, int, float)):
+                        continue
+                    value = str(raw)
+                    if (not key or key not in value) and re.fullmatch(
                         r"-?[0-9]{1,10}(?:\.[0-9]{1,20})?(?:[eE][+-]?[0-9]{1,2})?", value
                     ):
                         prices[kind] = value
-            results.append(
-                {
-                    "id": name,
-                    "vision": "image" in modalities if isinstance(modalities, list) else None,
-                    "pricing": prices,
-                }
-            )
+            if prices:
+                model["pricing"] = prices
+            results.append(model)
             if len(results) >= 2000:
                 break
         return results

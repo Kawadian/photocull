@@ -13,13 +13,15 @@ type Listing = {
   path?: string
 }
 
+type PathCheck = { path: string; free_bytes?: number; warning?: string }
+
 export type Picker = { field: string; label: string; mode: string; value: string; select: (value: string) => void }
 
 export function SettingsPicker({ picker, close }: { picker: Picker; close: () => void }) {
   const [listing, setListing] = useState<Listing>()
   const [input, setInput] = useState(picker.value)
   const [error, setError] = useState('')
-  const [verified, setVerified] = useState<{ path: string; free_bytes?: number }>()
+  const [verified, setVerified] = useState<PathCheck>()
   const [busy, setBusy] = useState(false)
   const current = useRef(false)
   const file = picker.mode === 'file'
@@ -59,10 +61,11 @@ export function SettingsPicker({ picker, close }: { picker: Picker; close: () =>
     setError('')
     setVerified(undefined)
     try {
-      const result = await settingsRequest<{ path: string; free_bytes?: number }>(
+      const result = await settingsRequest<PathCheck>(
         '/paths/check', { field: picker.field, path: input },
       )
-      if (select) {
+      const warned = verified?.path === result.path && verified.warning === result.warning
+      if (select && (!result.warning || warned)) {
         picker.select(result.path)
         close()
       } else {
@@ -80,7 +83,7 @@ export function SettingsPicker({ picker, close }: { picker: Picker; close: () =>
     <p>{picker.label}</p>
     <form onSubmit={(event) => { event.preventDefault(); void check() }}>
       <label className="settings-input-label">パスを入力
-        <input autoFocus className="settings-input" type="text" value={input} onChange={(event) => {
+        <input autoFocus className="settings-input" type="text" value={input} disabled={busy} onChange={(event) => {
           setInput(event.target.value)
           setVerified(undefined)
           setError('')
@@ -125,6 +128,7 @@ export function SettingsPicker({ picker, close }: { picker: Picker; close: () =>
     {verified && <p role="status">このパスを使用できます。
       {verified.free_bytes !== undefined && ` 空き容量 ${(verified.free_bytes / 2 ** 30).toFixed(1)} GiB`}
     </p>}
+    {verified?.warning && <p role="status" className="settings-warning">{verified.warning}</p>}
     <div className="dialog-actions">
       <button className="button secondary" type="button" onClick={close}>閉じる</button>
       <button className="button primary" type="button" disabled={busy || !input} onClick={() => void check(true)}>このパスを選択</button>

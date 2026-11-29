@@ -7,7 +7,6 @@ from typing import Annotated
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 
@@ -405,7 +404,7 @@ def settings_router(
         ):
             raise SettingsError("環境変数で指定された URL を使用してください。")
         options = OpenAISettings(
-            **live_vlm.read().openai.model_dump(), base_url=url, model=value.model or "models"
+            **live_vlm.read().openai.model_dump(), base_url=url, model=value.model
         )
         return provider.with_config(options)
 
@@ -466,12 +465,15 @@ def settings_router(
                 raise HTTPException(422, "モデルを入力してください。")
             return {"ok": provider.test_connection()["ok"]}
         try:
-            return {"items": [item for item in provider.models() if public(item) is not None]}
+            items = [item for item in provider.models() if public(item) is not None]
         except ProviderError:
-            return JSONResponse(
-                {"detail": "モデル一覧を取得できません。URL とアクセス制限を確認してください。"},
-                status_code=502,
-            )
+            items = []
+        if not items:
+            return {
+                "items": [],
+                "warning": "モデル一覧を取得できませんでした。モデル ID を手入力してください。",
+            }
+        return {"items": items}
 
     @router.post("/models")
     async def models(request: Request):

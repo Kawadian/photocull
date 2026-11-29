@@ -123,6 +123,8 @@ class PathBrowser:
                         return
                 finally:
                     os.close(fd)
+        except SettingsError:
+            raise
         except (OSError, ValueError, RuntimeError):
             pass
         raise SettingsError("許可範囲内に存在するアクセス可能なパスを指定してください。")
@@ -143,15 +145,22 @@ class PathBrowser:
             required = os.R_OK | (os.X_OK if mode != "file" else 0)
             if not os.access(proc, required, effective_ids=True):
                 raise SettingsError("指定されたパスに読み取り権限がありません。")
-            if mode.startswith("write") and (
-                not os.access(proc, os.W_OK, effective_ids=True)
-                or os.fstatvfs(fd).f_flag & os.ST_RDONLY
-            ):
-                raise SettingsError("指定されたディレクトリに書き込み権限がありません。")
             info = {"path": str(target)}
-            if field in CACHES:
-                space = os.fstatvfs(fd)
-                info["free_bytes"] = space.f_bavail * space.f_frsize
+            if mode.startswith("write"):
+                space = None
+                with suppress(OSError):
+                    space = os.fstatvfs(fd)
+                writable = os.access(proc, os.W_OK, effective_ids=True) and (
+                    space is None or not space.f_flag & os.ST_RDONLY
+                )
+                info["writable"] = writable
+                if not writable:
+                    info["warning"] = (
+                        "API コンテナからはこのパスに書き込めません。"
+                        "ワーカーの書き込み可否はワーカー側のマウントと権限を確認してください。"
+                    )
+                if field in CACHES and space is not None:
+                    info["free_bytes"] = space.f_bavail * space.f_frsize
             return info
 
     def list(self, field: str, raw: str, after: str) -> dict:
