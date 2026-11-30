@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from secrets import token_urlsafe
 from threading import Barrier
+from types import SimpleNamespace
 
+import pytest
 from fastapi.testclient import TestClient
 
 from photocull.api import TOKEN_HEADER, create_app
@@ -241,6 +245,61 @@ def test_paths_roots_permissions_and_symlinks(tmp_path):
         assert file.read_text() == "test contents should never be returned"
 
 
+@pytest.mark.parametrize("read_only_mount", [True, False])
+def test_read_only_path_check_and_save(tmp_path, monkeypatch, read_only_mount):
+    store, headers, library, root = deployment(tmp_path)
+    cache = root / "cache"
+    cache.mkdir()
+    unreadable = root / "unreadable"
+    unreadable.mkdir()
+    (root / "outside").symlink_to(library, target_is_directory=True)
+    (root / "file.txt").touch()
+    access = os.access
+
+    def permissions(path, mode, **kwargs):
+        if path.startswith("/proc/self/fd/"):
+            if os.readlink(path) == str(unreadable):
+                return False
+            if not read_only_mount and mode == os.W_OK:
+                return False
+        return access(path, mode, **kwargs)
+
+    monkeypatch.setattr("photocull.settings_paths.os.access", permissions)
+    monkeypatch.setattr(
+        "photocull.settings_paths.os.fstatvfs",
+        lambda _: SimpleNamespace(
+            f_flag=os.ST_RDONLY if read_only_mount else 0, f_bavail=10, f_frsize=4096
+        ),
+    )
+    field = "derivatives.large_dir"
+    with TestClient(create_app(settings_store=store), headers=headers) as client:
+        result = client.post(f"{URL}/paths/check", json={"field": field, "path": str(cache)})
+        assert result.status_code == 200
+        assert result.json()["writable"] is False
+        assert "ワーカー" in result.json()["warning"]
+        assert result.json()["free_bytes"] == 40960
+        for path in (
+            root / "../volumes/cache",
+            root / "%2e%2e",
+            root / "outside",
+            tmp_path,
+            root / "missing",
+            unreadable,
+            root / "file.txt",
+            library,
+        ):
+            assert (
+                client.post(
+                    f"{URL}/paths/check", json={"field": field, "path": str(path)}
+                ).status_code
+                == 422
+            )
+            assert change(client, {field: str(path)}, preview=True).status_code == 422
+        assert change(client, {field: str(cache)}, preview=True).status_code == 200
+        assert change(client, {field: str(cache)}).status_code == 200
+        assert store.read().settings.derivatives.large_dir == cache
+
+
 def test_secret_redaction_and_environment_precedence(tmp_path, monkeypatch):
     key = token_urlsafe(24)
     password = token_urlsafe(18)
@@ -276,6 +335,82 @@ def test_secret_redaction_and_environment_precedence(tmp_path, monkeypatch):
             assert key.encode() not in path.read_bytes()
             assert password.encode() not in path.read_bytes()
             assert b"env-model" not in path.read_bytes()
+
+
+@pytest.mark.parametrize("suffix", ["", "/", "/chat/completions", "/chat/completions/"])
+def test_openai_compatible_model_list_uses_configured_base(tmp_path, monkeypatch, suffix):
+    key = token_urlsafe(4)
+    monkeypatch.setenv("PHOTOCULL_VLM_API_KEY", key)
+    monkeypatch.delenv("HTTPS_PROXY", raising=False)
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append(self.path)
+            payload = json.dumps(
+                {
+                    "data": [
+                        {"id": "model-one"},
+                        {"id": "/models/local-vision"},
+                        {"id": self.headers.get("Authorization")},
+                    ]
+                }
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *_):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server, ThreadPoolExecutor(1) as pool:
+        base = f"http://127.0.0.1:{server.server_port}/openai"
+        store, headers, *_ = deployment(
+            tmp_path, env={"PHOTOCULL_SETTINGS_ENDPOINTS": base + suffix}
+        )
+        pool.submit(server.serve_forever, poll_interval=0.02)
+        try:
+            with TestClient(create_app(settings_store=store), headers=headers) as client:
+                response = client.post(f"{URL}/models", json={"base_url": base + suffix})
+                assert response.status_code == 200
+                assert key not in response.text
+                assert response.json() == {
+                    "items": [{"id": "model-one"}, {"id": "/models/local-vision"}]
+                }
+                assert requests == ["/openai/models"]
+        finally:
+            server.shutdown()
+
+
+@pytest.mark.parametrize("failure", ["unsupported", "timeout", "authorization"])
+def test_models_unavailable_keeps_manual_setting_usable(tmp_path, monkeypatch, failure):
+    from photocull.vlm import ProviderError, TemporaryFailure
+
+    store, headers, *_ = deployment(tmp_path)
+    key = token_urlsafe(24)
+    monkeypatch.setenv("PHOTOCULL_VLM_API_KEY", key)
+
+    def http(*_):
+        if failure == "timeout":
+            raise TemporaryFailure()
+        if failure == "authorization":
+            raise ProviderError("request_rejected")
+        return json.dumps({"error": key}).encode()
+
+    monkeypatch.setattr(OpenAIProvider, "_http", http)
+    with TestClient(create_app(settings_store=store), headers=headers) as client:
+        result = client.post(f"{URL}/models", json={"base_url": TRUSTED})
+        assert key not in result.text
+        assert result.status_code == 200
+        assert result.json()["items"] == []
+        assert result.json()["warning"]
+        assert (
+            change(
+                client, {"vlm.openai.base_url": TRUSTED, "vlm.openai.model": "manual-vision"}
+            ).status_code
+            == 200
+        )
 
 
 def test_models_and_connection_use_approved_targets(tmp_path, monkeypatch):
