@@ -17,3 +17,6 @@ photocull/**/__pycache__/
 !frontend/src/**
 !scripts/
 !scripts/install_dnglab.sh
+
+!frontend/public/
+!frontend/public/**

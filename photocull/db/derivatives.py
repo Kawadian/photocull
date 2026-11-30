@@ -88,14 +88,15 @@ def claim_files(db: sqlite3.Connection, recipe: str, priority: int) -> list[Deri
         if first is None:
             return []
         rows = [first]
-        if not first["variant"].endswith(".mp4"):
+        if not first["variant"].endswith((".mp4", ".ts")):
             rows.extend(
                 db.execute(
                     """SELECT f.asset_id, a.path, a.kind, a.source_key, f.version,
                               f.variant, f.priority
                        FROM derivative_files AS f JOIN assets AS a ON a.id = f.asset_id
                        WHERE f.asset_id = ? AND f.version = ? AND f.status = 'pending'
-                         AND f.variant <> ? AND f.variant NOT LIKE '%.mp4'
+                         AND f.variant <> ?
+                         AND f.variant NOT LIKE '%.mp4' AND f.variant NOT LIKE '%.ts'
                        ORDER BY f.priority DESC, f.requested_at LIMIT 3""",
                     (first["asset_id"], first["version"], first["variant"]),
                 )

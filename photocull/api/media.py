@@ -31,8 +31,11 @@ from photocull.media.derivatives import (
     WORKER_RECIPE_FILE,
     Variant,
     derivative_path,
+    find_variant,
+    playlist,
     recipe,
     relative_path,
+    segment_count,
 )
 from photocull.media.walk import MediaJail, OutsideLibrary, open_directory, source_key
 
@@ -222,7 +225,7 @@ def mount_media(settings: Settings, library_path, hits: CacheAccess) -> APIRoute
 
     def asset_for_media(db, asset_id: int, version: str):
         row = db.execute(
-            "SELECT kind, path, content_hash FROM assets WHERE id = ? AND active = 1",
+            "SELECT kind, path, content_hash, duration FROM assets WHERE id = ? AND active = 1",
             (asset_id,),
         ).fetchone()
         if row is None or version != row["content_hash"] + version_suffix:
@@ -305,6 +308,40 @@ def mount_media(settings: Settings, library_path, hits: CacheAccess) -> APIRoute
             if variant.mime == "video/mp4" and row["kind"] != "video":
                 raise HTTPException(404, "Derivative unavailable")
             return serve(request, db, path, library, asset_id, variant, version)
+
+    @router.get(base + "/hls/{version}/{name}")
+    async def stream(request: Request, library: str, asset_id: Id, version: Version, name: str):
+        path = library_path(library)
+
+        def read():
+            with connect(path, timeout_ms=500) as db:
+                row = asset_for_media(db, asset_id, version)
+                count = segment_count(row["duration"])
+                if not config.enabled or row["kind"] != "video" or not count:
+                    raise HTTPException(404, "Stream unavailable")
+                if name.endswith(".m3u8") and (body := playlist(name, row["duration"])):
+                    return Response(
+                        body,
+                        media_type="application/vnd.apple.mpegurl",
+                        headers={"Cache-Control": IMMUTABLE},
+                    )
+                variant = find_variant(name)
+                if variant is None or variant.segment is None or variant.segment >= count:
+                    raise HTTPException(404, "Unknown video segment")
+                return serve(request, db, path, library, asset_id, variant, version)
+
+        # Native HLS players require a playable segment rather than the queue's 202 JSON.
+        # Leave DB connections and the thread pool free while the worker encodes.
+        deadline = time.monotonic() + 30
+        while True:
+            response = await asyncio.to_thread(read)
+            if response.status_code != 202:
+                return response
+            if time.monotonic() >= deadline or await request.is_disconnected():
+                return Response(
+                    status_code=503, headers={"Retry-After": "2", "Cache-Control": NO_STORE}
+                )
+            await asyncio.sleep(0.35)
 
     @router.api_route(base + "/delivery/{version}", methods=["GET", "HEAD"])
     def deliver(
