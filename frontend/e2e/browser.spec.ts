@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test'
+import { expect, test, type Locator } from '@playwright/test'
 
 test('opens the cross-library timeline from Review and shares navigation state', async ({ page }, info) => {
   test.setTimeout(60_000)
@@ -327,6 +327,30 @@ test.describe('375 px touch layout', () => {
     await expect(gallery.getByText('条件に一致する写真や動画がありません')).toBeVisible()
     await gallery.getByRole('button', { name: '絞り込みを解除' }).tap()
     await expect(gallery.getByRole('button', { name: 'Frame-118.jpg', exact: true })).toBeVisible()
+    await expect(page.locator('body')).toHaveJSProperty('scrollWidth', 375)
+  })
+
+  test('fits long filter values and keeps date and rating pairs aligned', async ({ page }) => {
+    const camera = 'Insta360 Luna Ultra with a long camera model name'
+    const query = new URLSearchParams({
+      view: 'browser', library: 'gallery-2024', camera, start: '2024-05-01', end: '2024-05-01',
+    })
+    await page.goto('/?' + query)
+    await page.getByRole('button', { name: '絞り込み', exact: true }).tap()
+    const dialog = page.getByRole('dialog', { name: '絞り込み', exact: true })
+    const scroller = dialog.locator('.pcb-filter-scroll')
+    const fits = () => scroller.evaluate((element) => element.scrollWidth === element.clientWidth)
+    await expect(dialog.getByRole('combobox', { name: 'カメラ', exact: true })).toHaveValue(camera)
+    await expect.poll(fits).toBe(true)
+    await dialog.getByRole('checkbox', { name: '期間指定' }).check()
+    await expect.poll(fits).toBe(true)
+
+    const top = (field: Locator) => field.evaluate((element) => element.getBoundingClientRect().top)
+    expect(await top(dialog.getByLabel('開始日', { exact: true })))
+      .toBe(await top(dialog.getByLabel('終了日', { exact: true })))
+    expect(await top(dialog.getByRole('combobox', { name: '評価の下限', exact: true })))
+      .toBe(await top(dialog.getByRole('combobox', { name: '評価の上限', exact: true })))
+    await expect(dialog.getByRole('button', { name: '適用', exact: true })).toBeInViewport()
     await expect(page.locator('body')).toHaveJSProperty('scrollWidth', 375)
   })
 })

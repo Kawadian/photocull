@@ -162,53 +162,57 @@ export function FiltersDialog({ location, apply, close, text, busy, error }: {
           <X size={18} aria-hidden="true" />
         </button>
       </header>
-      <div className="pcb-filter-fields">
-        {select('kind', labels.kind, [
-          { label: labels.photos, value: 'photo' },
-          { label: text.video, value: 'video' },
-          { label: 'RAW', value: 'raw' },
-          { label: 'HEIF', value: 'heif' },
-        ])}
-        {select('flag', labels.flagged, [
-          { label: labels.manual, value: 'manual' },
-          { label: labels.automatic, value: 'automatic' },
-          { label: labels.clear, value: 'clear' },
-        ])}
-        {select('tag', labels.tag, facets?.tags ?? [])}
-        {select('person', labels.person, facets?.people ?? [])}
-        {select('camera', text.camera, facets?.cameras ?? [])}
-        {select('lens', text.lens, facets?.lenses ?? [])}
-        <div className="pcb-filter-flags">
-          {(!!facets?.places.length || !!draft.place) && select('place', labels.place, facets?.places ?? [])}
-          <label className="pcb-favorite-filter">
-            <input type="checkbox" checked={draft.favorite === 'true'}
-              onChange={(event) => set('favorite', event.target.checked ? 'true' : '')} /> {labels.favorites}
-          </label>
+      <div className="pcb-filter-scroll">
+        <div className="pcb-filter-fields">
+          {select('kind', labels.kind, [
+            { label: labels.photos, value: 'photo' },
+            { label: text.video, value: 'video' },
+            { label: 'RAW', value: 'raw' },
+            { label: 'HEIF', value: 'heif' },
+          ])}
+          {select('flag', labels.flagged, [
+            { label: labels.manual, value: 'manual' },
+            { label: labels.automatic, value: 'automatic' },
+            { label: labels.clear, value: 'clear' },
+          ])}
+          {select('tag', labels.tag, facets?.tags ?? [])}
+          {select('person', labels.person, facets?.people ?? [])}
+          {select('camera', text.camera, facets?.cameras ?? [])}
+          {select('lens', text.lens, facets?.lenses ?? [])}
+          <div className="pcb-filter-flags">
+            {(!!facets?.places.length || !!draft.place) && select('place', labels.place, facets?.places ?? [])}
+            <label className="pcb-favorite-filter">
+              <input type="checkbox" checked={draft.favorite === 'true'}
+                onChange={(event) => set('favorite', event.target.checked ? 'true' : '')} /> {labels.favorites}
+            </label>
+          </div>
+          <div className="pcb-filter-dates">
+            <label className="pcb-favorite-filter pcb-range-toggle">
+              <input type="checkbox" checked={range} onChange={(event) => {
+                setRange(event.target.checked)
+                if (!event.target.checked) setDay(draft.start || draft.end || '')
+              }} /> {labels.range}
+            </label>
+            {range ? <>{dates('start', labels.start)}{dates('end', labels.end)}</> :
+              <label className="pcb-filter-field">{labels.day}
+                <input type="date" value={draft.start ?? ''} onChange={(event) => setDay(event.target.value)} />
+              </label>}
+          </div>
+          {select('min_rating', labels.ratingMin, ratings.filter((entry) =>
+            draft.max_rating == null || Number(entry.value) <= Number(draft.max_rating)))}
+          {select('max_rating', labels.ratingMax, ratings.filter((entry) =>
+            draft.min_rating == null || Number(entry.value) >= Number(draft.min_rating)))}
+          {score('min_sharpness', labels.sharpMin, '0', draft.max_sharpness ?? '1')}
+          {score('max_sharpness', labels.sharpMax, draft.min_sharpness ?? '0')}
+          {score('min_aesthetic', labels.aestheticMin, '0', draft.max_aesthetic ?? '1')}
+          {score('max_aesthetic', labels.aestheticMax, draft.min_aesthetic ?? '0')}
+          {(!result || result.error) && <div className="pcb-filter-status" role="status">
+            {result?.error ? labels.unavailable : labels.loading}
+            {result?.error && <button type="button" className="pcb-control" onClick={() => setRetry((value) => value + 1)}>
+              {text.retry}
+            </button>}
+          </div>}
         </div>
-        <label className="pcb-favorite-filter">
-          <input type="checkbox" checked={range} onChange={(event) => {
-            setRange(event.target.checked)
-            if (!event.target.checked) setDay(draft.start || draft.end || '')
-          }} /> {labels.range}
-        </label>
-        {range ? <>{dates('start', labels.start)}{dates('end', labels.end)}</> :
-          <label className="pcb-filter-field">{labels.day}
-            <input type="date" value={draft.start ?? ''} onChange={(event) => setDay(event.target.value)} />
-          </label>}
-        {select('min_rating', labels.ratingMin, ratings.filter((entry) =>
-          draft.max_rating == null || Number(entry.value) <= Number(draft.max_rating)))}
-        {select('max_rating', labels.ratingMax, ratings.filter((entry) =>
-          draft.min_rating == null || Number(entry.value) >= Number(draft.min_rating)))}
-        {score('min_sharpness', labels.sharpMin, '0', draft.max_sharpness ?? '1')}
-        {score('max_sharpness', labels.sharpMax, draft.min_sharpness ?? '0')}
-        {score('min_aesthetic', labels.aestheticMin, '0', draft.max_aesthetic ?? '1')}
-        {score('max_aesthetic', labels.aestheticMax, draft.min_aesthetic ?? '0')}
-        {(!result || result.error) && <div className="pcb-filter-status" role="status">
-          {result?.error ? labels.unavailable : labels.loading}
-          {result?.error && <button type="button" className="pcb-control" onClick={() => setRetry((value) => value + 1)}>
-            {text.retry}
-          </button>}
-        </div>}
       </div>
       {error && <p className="pcb-filter-error" role="alert">{error}</p>}
       <footer>
