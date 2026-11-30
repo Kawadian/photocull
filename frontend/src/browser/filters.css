@@ -23,16 +23,26 @@
 .pcb-filter-form header { border-bottom: 1px solid var(--pcb-edge); }
 .pcb-filter-form footer { border-top: 1px solid var(--pcb-edge); }
 .pcb-filter-form .pcb-apply { background: var(--pcb-soft); color: var(--pcb-accent); }
+.pcb-filter-scroll {
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
 .pcb-filter-fields {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   align-items: end;
-  overflow-y: auto;
-  overscroll-behavior: contain;
   gap: 12px;
   padding: 15px 16px;
 }
-.pcb-filter-field { display: grid; gap: 4px; font-size: 13px; color: var(--pcb-muted); }
+.pcb-filter-field {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+  font-size: 13px;
+  color: var(--pcb-muted);
+}
 .pcb-filter-field :is(select, input) {
   height: 44px;
   width: 100%;
@@ -43,13 +53,15 @@
   color: var(--pcb-text);
   background: var(--pcb-bg);
 }
-.pcb-filter-flags {
+.pcb-filter-field select { text-overflow: ellipsis; }
+.pcb-filter-flags, .pcb-filter-dates {
   grid-column: 1 / -1;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
+  gap: inherit;
   align-items: end;
 }
+.pcb-range-toggle:has(:checked) { grid-column: 1 / -1; }
 .pcb-favorite-filter { display: flex; align-items: center; gap: 6px; min-height: 44px; font-size: 13px; }
 .pcb-favorite-filter input { width: 20px; height: 20px; accent-color: var(--pcb-accent); }
 .pcb-filter-status { grid-column: 1 / -1; display: flex; align-items: center; gap: 8px; font-size: 13px; }
@@ -62,4 +74,5 @@
   .pcb-filter-dialog { width: calc(100% - 22px); max-height: 92dvh; }
   .pcb-filter-form { max-height: 92dvh; }
   .pcb-filter-fields { gap: 10px; padding-inline: 12px; }
+  .pcb-filter-field :is(select, input) { font-size: 16px; }
 }
