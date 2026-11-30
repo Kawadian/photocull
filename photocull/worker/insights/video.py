@@ -123,7 +123,7 @@ def probe(source, fd, pulse):
     return duration, any(stream.get("codec_type") == "audio" for stream in streams)
 
 
-def ffmpeg(source, threads):
+def ffmpeg(source, threads, *, seek=None):
     return [
         "ffmpeg",
         "-hide_banner",
@@ -140,6 +140,7 @@ def ffmpeg(source, threads):
         VIDEO_FORMATS,
         "-max_streams",
         "128",
+        *(["-ss", str(seek)] if seek is not None else []),
         "-i",
         source,
     ]
@@ -282,8 +283,12 @@ def proxy(
     limits=(1280, 720, "2M", "96k"),
     max_bytes=None,
     coordinates=None,
+    segment=None,
 ):
+    from photocull.media.derivatives import SEGMENT_SECONDS
+
     width, height, bitrate, audio = limits
+    start = segment * SEGMENT_SECONDS if segment is not None else None
     location = []
     if coordinates is not None:
         latitude, longitude = coordinates
@@ -291,7 +296,8 @@ def proxy(
     with stage_artifact(target, ".video-") as tmp:
         output = tmp.fileno()
         args = [
-            *ffmpeg(source, threads),
+            *ffmpeg(source, threads, seek=start),
+            *(["-t", str(SEGMENT_SECONDS), "-r", "24", "-bf", "0"] if segment is not None else []),
             "-map",
             "0:V:0",
             "-map",
@@ -316,18 +322,28 @@ def proxy(
             "-maxrate",
             bitrate,
             "-bufsize",
-            "4M" if bitrate == "2M" else "1700k",
+            bitrate if segment is not None else ("4M" if bitrate == "2M" else "1700k"),
             "-c:a",
             "aac",
             "-b:a",
             audio,
             *location,
-            "-movflags",
-            "+faststart",
+            *(
+                ["-movflags", "+faststart"]
+                if segment is None
+                else [
+                    "-ar",
+                    "48000",
+                    "-output_ts_offset",
+                    str(start),
+                    "-muxdelay",
+                    "0",
+                ]
+            ),
             "-progress",
             "pipe:1",
             "-f",
-            "mp4",
+            "mp4" if segment is None else "mpegts",
             "-y",
             f"/proc/self/fd/{output}",
         ]

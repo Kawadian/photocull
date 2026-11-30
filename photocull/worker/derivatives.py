@@ -19,11 +19,13 @@ from photocull.media.artifacts import (
     unlink_artifact,
 )
 from photocull.media.derivatives import (
+    STREAM_LIMITS,
     VARIANTS,
     VIDEO_LIMITS,
     WORKER_DISABLED,
     WORKER_RECIPE_FILE,
     derivative_path,
+    find_variant,
     recipe,
 )
 from photocull.media.walk import MediaJail, SourceChanged, open_directory, source_key
@@ -96,7 +98,7 @@ def _generate(settings: Settings, library: str, jobs: list[queue.DerivativeJob],
 
     with jail.open_media(first.path) as (fd, _), ExitStack() as stack:
         verify(fd)
-        video = first.variant in VIDEO_LIMITS
+        video = first.variant in VIDEO_LIMITS or first.variant.endswith(".ts")
         if not video:
             digest = first.version.split("-", 1)[0]
             legacy = cache_path(settings.library_state(library), "previews", first.asset_id, digest)
@@ -113,7 +115,9 @@ def _generate(settings: Settings, library: str, jobs: list[queue.DerivativeJob],
         for job in jobs:
             try:
                 pulse()
-                variant = VARIANTS[job.variant]
+                variant = find_variant(job.variant)
+                if variant is None:
+                    raise ValueError("Unknown derivative")
                 target = derivative_path(settings, library, job.asset_id, variant, job.version)
                 tier_mib = config.hot_mib if variant.tier == "hot" else config.large_mib
                 budget = tier_mib * MIB // FILE_BUDGET_DIVISOR
@@ -127,7 +131,10 @@ def _generate(settings: Settings, library: str, jobs: list[queue.DerivativeJob],
                         1,
                         target,
                         pulse,
-                        limits=VIDEO_LIMITS[job.variant],
+                        limits=STREAM_LIMITS[variant.edge]
+                        if variant.segment is not None
+                        else VIDEO_LIMITS[job.variant],
+                        segment=variant.segment,
                         max_bytes=budget,
                         coordinates=coordinates,
                     )
@@ -179,7 +186,7 @@ class Derivatives:
             )
             for name, db in self.catalogs.items():
                 for entry in queue.recover_files(db):
-                    if variant := VARIANTS.get(entry["variant"]):
+                    if variant := find_variant(entry["variant"]):
                         with suppress(OSError, ValueError):
                             unlink_artifact(
                                 derivative_path(
@@ -227,7 +234,7 @@ class Derivatives:
                 if not candidates:
                     break
                 _, name, oldest = min(candidates)
-                variant = VARIANTS.get(oldest["variant"])
+                variant = find_variant(oldest["variant"])
                 key = (oldest["asset_id"], oldest["variant"], oldest["version"])
                 if variant:
                     try:

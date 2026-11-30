@@ -7,6 +7,7 @@ import tseslint from 'typescript-eslint'
 export default defineConfig(
   globalIgnores(['dist']),
   js.configs.recommended,
+  { files: ['public/sw.js'], languageOptions: { globals: globals.serviceworker } },
   tseslint.configs.recommended,
   {
     files: ['src/**/*.{ts,tsx}'],

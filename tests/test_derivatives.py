@@ -564,3 +564,81 @@ def test_derivative_batch_keeps_accountable_outputs_and_rejects_an_oversized_fil
         target = derivative_path(settings, "photos", 1, VARIANTS[name], version)
         assert target.exists() is (name in sizes)
     assert not list(settings.derivative_root("hot").rglob(".derivative-*"))
+
+
+def test_on_demand_stream_can_seek_before_encoding_the_start(tmp_path):
+    settings = settings_for(tmp_path)
+    source = settings.libraries["photos"].root / "clip.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=320x180:r=12",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440",
+            "-t",
+            "13.5",
+            "-threads",
+            "1",
+            "-metadata",
+            "location=+35.000+139.000/",
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "aac",
+            str(source),
+        ],
+        check=True,
+    )
+    original = source.read_bytes()
+    with TestClient(create_app(settings)) as client, start_worker(settings):
+        asset = scan(client)[source.name]
+        base = f"{BASE}/assets/{asset['id']}/hls/{version(settings, asset)}"
+        master = client.get(base + "/master.m3u8")
+        assert master.status_code == 200 and "360.m3u8" in master.text
+        media = client.get(base + "/360.m3u8")
+        assert media.status_code == 200 and "#EXT-X-ENDLIST" in media.text
+        assert media.text.count("#EXTINF:") == 4
+        assert client.get(base + "/stream-360-4.ts").status_code == 404
+        assert client.get(base + "/location-video.mp4").status_code == 404
+        url = base + "/stream-360-2.ts"
+        response = client.get(url)
+        assert response.status_code == 200 and response.headers["content-type"] == "video/mp2t"
+        assert response.content[:1] == b"\x47"
+        transport = tmp_path / "segment.ts"
+        transport.write_bytes(response.content)
+        probe = json.loads(
+            subprocess.check_output(
+                [
+                    "ffprobe",
+                    "-v",
+                    "error",
+                    "-show_format",
+                    "-show_streams",
+                    "-of",
+                    "json",
+                    str(transport),
+                ]
+            )
+        )
+        assert float(probe["format"]["duration"]) == pytest.approx(4, abs=0.15)
+        assert float(probe["format"]["start_time"]) == pytest.approx(8, abs=0.15)
+        assert {track["codec_name"] for track in probe["streams"]} == {"h264", "aac"}
+        assert "location" not in probe["format"].get("tags", {})
+        assert (
+            client.get(url, headers={"If-None-Match": response.headers["etag"]}).status_code == 304
+        )
+        with connect(settings.library_state("photos") / "index.db") as db:
+            assert [
+                row[0]
+                for row in db.execute(
+                    "SELECT variant FROM derivative_files WHERE asset_id=?", (asset["id"],)
+                )
+            ] == ["stream-360-2.ts"]
+    assert source.read_bytes() == original

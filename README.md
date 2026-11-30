@@ -233,6 +233,9 @@ GitHub Actions runs these checks for pull requests and pushes to `main`, includi
 
 ## 日本語
 
+写真ブラウザは HTTPS で開き、ブラウザの「アプリをインストール」、または iPhone の Safari で「共有 → ホーム画面に追加」を選ぶと、Photocull アイコンから起動できます。「絞り込み → 撮影日」で 1 日分の写真・動画を表示します。動画は再生時に必要な区間から配信し、「自動」で回線に合わせて画質を選択します。[写真ブラウザのガイド](docs/BROWSER.md)
+
+
 Photocull は、LAN または Tailscale 内で写真・動画を選別するためのセルフホスト型ツールです。フォルダー別・撮影日別に閲覧でき、インデックス作成中もブラウザーで選別できます。
 
 1. Python 3.12、uv、Node.js 24、動画用の FFmpeg を用意します。

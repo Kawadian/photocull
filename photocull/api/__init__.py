@@ -707,6 +707,15 @@ def create_app(
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
+    @app.get("/sw.js")
+    def service_worker():
+        path = settings.static_dir / "sw.js"
+        if not path.is_file():
+            raise HTTPException(404, "Service worker unavailable")
+        return FileResponse(
+            path, media_type="text/javascript", headers={"Cache-Control": "no-cache"}
+        )
+
     @app.get("/", include_in_schema=False)
     def frontend():
         index = settings.static_dir / "index.html"

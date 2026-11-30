@@ -25,6 +25,8 @@ const en = {
   auto: 'Automatic tags',
   place: 'Place',
   person: 'Person',
+  day: 'Shooting day',
+  range: 'Date range',
   start: 'From date',
   end: 'To date',
   ratingMin: 'Minimum rating',
@@ -58,6 +60,8 @@ export const filterText: Record<Language, typeof en> = {
     auto: '自動タグ',
     place: '場所',
     person: '人物',
+    day: '撮影日',
+    range: '期間指定',
     start: '開始日',
     end: '終了日',
     ratingMin: '評価の下限',
@@ -85,6 +89,7 @@ export function FiltersDialog({ location, apply, close, text, busy, error }: {
 }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const [draft, setDraft] = useState(location.filters)
+  const [range, setRange] = useState(location.filters.start !== location.filters.end)
   const [retry, setRetry] = useState(0)
   const result = useRemote<Facets>(browseUrl('facets', location.library), retry)
   const facets = result?.data
@@ -103,6 +108,11 @@ export function FiltersDialog({ location, apply, close, text, busy, error }: {
       else delete next[name]
       return next
     })
+  }
+
+  function setDay(day: string) {
+    set('start', day)
+    set('end', day)
   }
 
   function options(items: Option[]) {
@@ -175,8 +185,16 @@ export function FiltersDialog({ location, apply, close, text, busy, error }: {
               onChange={(event) => set('favorite', event.target.checked ? 'true' : '')} /> {labels.favorites}
           </label>
         </div>
-        {dates('start', labels.start)}
-        {dates('end', labels.end)}
+        <label className="pcb-favorite-filter">
+          <input type="checkbox" checked={range} onChange={(event) => {
+            setRange(event.target.checked)
+            if (!event.target.checked) setDay(draft.start || draft.end || '')
+          }} /> {labels.range}
+        </label>
+        {range ? <>{dates('start', labels.start)}{dates('end', labels.end)}</> :
+          <label className="pcb-filter-field">{labels.day}
+            <input type="date" value={draft.start ?? ''} onChange={(event) => setDay(event.target.value)} />
+          </label>}
         {select('min_rating', labels.ratingMin, ratings.filter((entry) =>
           draft.max_rating == null || Number(entry.value) <= Number(draft.max_rating)))}
         {select('max_rating', labels.ratingMax, ratings.filter((entry) =>
