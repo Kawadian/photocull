@@ -96,7 +96,7 @@ const groups: Description[][] = [
   [
     ['browser.strip_location', '位置情報を既定で除去', 'ブラウザの画面やダウンロードで位置情報の表示・転送を既定で抑止します。'],
     ['derivatives.original_download', '原本のダウンロード', 'ブラウザで原本の取得を許可します。位置情報を含む場合があります。'],
-    ['derivatives.original_streaming', '原本の動画ストリーミング', 'ブラウザで原本の動画を配信できるようにします。'],
+    ['derivatives.original_streaming', '原本の動画ストリーミング', 'プレビューで原本の動画を優先して再生します。原本には位置情報が含まれる場合があります。'],
   ],
   [
     ['insights.story', 'ストーリー', '時刻や位置情報に基づいて写真をストーリーにまとめます。'],

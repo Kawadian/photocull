@@ -25,7 +25,8 @@ export function VideoPlayer({ library, asset, media, text, children }: {
   children: ReactNode
 }) {
   const segmented = !!media.recipe && !!asset.duration && asset.duration > 0 && asset.duration <= 86400
-  const [quality, setQuality] = useState(media.recipe ? (segmented ? 'auto' : '480') : 'original')
+  const proxyQuality = segmented ? 'auto' : '480'
+  const [quality, setQuality] = useState(media.original_streaming ? 'original' : proxyQuality)
   const [start, setStart] = useState(0)
   const [failed, setFailed] = useState('')
   const [fallback, setFallback] = useState('')
@@ -47,7 +48,7 @@ export function VideoPlayer({ library, asset, media, text, children }: {
 
   useEffect(() => {
     const video = player.current
-    if (!useStream || !playable || !video) return
+    if (!playable || !video) return
     let closed = false
     let destroy: (() => void) | undefined
     function fallbackToFile() {
@@ -55,8 +56,8 @@ export function VideoPlayer({ library, asset, media, text, children }: {
       if (video && video.currentTime > 0) seek.current = video.currentTime
       setFallback(stream + ':' + start)
     }
-    if (video.canPlayType('application/vnd.apple.mpegurl')) {
-      video.src = stream
+    if (!useStream || video.canPlayType('application/vnd.apple.mpegurl')) {
+      video.src = useStream ? stream : file
     } else {
       void import('hls.js/light').then(({ default: Hls }) => {
         if (closed) return
@@ -75,7 +76,7 @@ export function VideoPlayer({ library, asset, media, text, children }: {
       video.removeAttribute('src')
       video.load()
     }
-  }, [key, playable, start, stream, useStream])
+  }, [file, key, playable, start, stream, useStream])
   const analysis = useRemote<VideoAnalysis>(base + '/insights/assets/' + asset.id + '/video')?.data
   const highlights = analysis?.video?.data?.highlights ?? []
 
@@ -86,33 +87,42 @@ export function VideoPlayer({ library, asset, media, text, children }: {
   }
 
   return <>
-    {playable ? <video key={key} src={useStream ? undefined : file} controls playsInline autoPlay={resume}
+    {playable ? <video key={key} controls playsInline autoPlay={resume}
       preload="metadata" ref={player}
       poster={mediaUrl(base, asset, 'preview')}
       onLoadedMetadata={(event) => { event.currentTarget.currentTime = seek.current }}
-      onError={() => setFailed(key)} /> : children}
+      onError={(event) => {
+        if (event.currentTarget.currentTime > 0) seek.current = event.currentTarget.currentTime
+        setFailed(key)
+      }} /> : children}
     {!!highlights.length && <div className="pcb-highlights" role="group" aria-label={text.highlights}>
       <span>{text.highlights}</span>
       {highlights.map((highlight) => <button key={highlight.start} className="pcb-control" type="button"
         onClick={() => jump(highlight.start)}>{timestamp(highlight.start)}</button>)}
     </div>}
-    <div className="pcb-playback">
-      <select aria-label={text.videoQuality} value={quality} onChange={(event) => {
+    {(quality !== 'original' || !playable) && <div className="pcb-playback">
+      {quality !== 'original' && <select aria-label={text.videoQuality} value={quality} onChange={(event) => {
         if (player.current) {
           seek.current = player.current.currentTime
           setResume(!player.current.paused)
         }
+        setFailed('')
         setQuality(event.target.value)
       }}>
         {segmented && <><option value="auto">{text.autoQuality}</option><option value="360">360p</option></>}
         {media.recipe && <><option value="480">480p</option><option value="720">720p</option></>}
         {media.original_streaming && <option value="original">{text.original}</option>}
-      </select>
+      </select>}
       {!start ? <button type="button" className="pcb-icon" aria-label={text.prepareVideo}
         title={text.prepareVideo} onClick={() => setStart(1)}><Play size={19} aria-hidden="true" /></button>
         : !playable && (status === 'error'
-          ? <button type="button" className="pcb-control" onClick={() => setStart(start + 1)}>{text.retry}</button>
+          ? <>
+            {quality === 'original' && <span role="status">{text.originalVideoError}</span>}
+            <button type="button" className="pcb-control" onClick={() => setStart(start + 1)}>{text.retry}</button>
+            {quality === 'original' && media.recipe && <button type="button" className="pcb-control"
+              onClick={() => { setResume(true); setQuality(proxyQuality); setStart(start + 1) }}>{text.playCompatibleVideo}</button>}
+          </>
           : <span role="status">{text.preparingVideo}</span>)}
-    </div>
+    </div>}
   </>
 }

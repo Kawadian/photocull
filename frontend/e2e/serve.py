@@ -47,6 +47,8 @@ def write_fixtures(root: Path) -> Library:
         gradient.resize((384, 256)).convert("RGB").save(root / "zz-review.tiff")
     if root.name == "insights":
         Image.new("RGB", (120, 90), (30, 50, 220)).save(root / "blue.jpg")
+    if root.name in ("insights", "original-video"):
+        original = root.name == "original-video"
         subprocess.run(
             [
                 "ffmpeg",
@@ -59,8 +61,8 @@ def write_fixtures(root: Path) -> Library:
                 "-t",
                 "6",
                 "-c:v",
-                "mpeg4",
-                str(root / "walk.mov"),
+                "libx264" if original else "mpeg4",
+                str(root / ("original.mp4" if original else "walk.mov")),
             ],
             check=True,
         )
@@ -92,6 +94,7 @@ def main() -> None:
                         "mobile",
                         "semantic",
                         "insights",
+                        "original-video",
                         "archive",
                         "scan-errors",
                     )
@@ -102,7 +105,9 @@ def main() -> None:
             token_file=token_file,
             static_dir=Path(__file__).resolve().parents[1] / "dist",
             scoring=ScoringSettings(min_sharpness=0),
-            derivatives=DerivativeSettings(prewarm=0, original_download=True),
+            derivatives=DerivativeSettings(
+                prewarm=0, original_download=True, original_streaming=True
+            ),
             worker=WorkerSettings(memory_mb=3072),
             ml=MLSettings(enabled=True, tag_top_k=1, offline=True),
             archive=ArchiveSettings(

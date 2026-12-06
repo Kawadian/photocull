@@ -399,7 +399,9 @@ def mount_media(settings: Settings, library_path, hits: CacheAccess) -> APIRoute
             raise HTTPException(404, "Original media unavailable")
         title = PurePosixPath(row["path"]).name
         mime = "application/octet-stream"
+        headers = {"Cache-Control": NO_STORE, "X-Content-Type-Options": "nosniff"}
         if mode == "stream":
+            headers["X-Accel-Buffering"] = "no"
             mime = {
                 ".mp4": "video/mp4",
                 ".mov": "video/quicktime",
@@ -418,7 +420,7 @@ def mount_media(settings: Settings, library_path, hits: CacheAccess) -> APIRoute
         return OpenMedia(
             open_original,
             mime,
-            {"Cache-Control": NO_STORE, "X-Content-Type-Options": "nosniff"},
+            headers,
             filename=title if mode == "download" else None,
         )
 

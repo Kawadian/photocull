@@ -257,11 +257,14 @@ def test_raw_heif_and_video_poster_and_both_faststart_proxies(tmp_path):
 
         url = f"{BASE}/assets/{row['id']}/original"
         assert client.get(url).status_code == 404
-        original = client.get(
-            url + "?mode=stream&include_location=true", headers={"Range": "bytes=0-31"}
-        )
-        assert original.status_code == 206
-        assert original.content == clip.read_bytes()[:32]
+        source = clip.read_bytes()
+        url += "?mode=stream&include_location=true"
+        for start, end in ((0, 31), (len(source) - 32, len(source) - 1)):
+            original = client.get(url, headers={"Range": f"bytes={start}-{end}"})
+            assert original.status_code == 206
+            assert original.headers["Content-Range"] == f"bytes {start}-{end}/{len(source)}"
+            assert original.headers["X-Accel-Buffering"] == "no"
+            assert original.content == source[start : end + 1]
 
 
 def test_batched_touches_global_lru_and_disk_accounting(tmp_path):
