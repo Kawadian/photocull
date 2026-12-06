@@ -106,7 +106,37 @@ test('recovers from catalog and failed preview requests and opens a shared photo
   await expect(dialog).toHaveCount(0)
 })
 
-test('prepares a video from its poster and switches proxy quality', async ({ page, request }, info) => {
+test('plays and seeks the original video using byte ranges', async ({ page, request }) => {
+  await request.post('/api/libraries/original-video/scans')
+  await expect.poll(async () => {
+    const response = await request.get('/api/libraries/original-video/assets?kind=video')
+    const { items } = await response.json()
+    return items[0]?.preview_status
+  }, { timeout: 15_000 }).toBe('done')
+  const requested = new Set<string>()
+  page.on('request', (request) => requested.add(request.url()))
+  await page.goto('/?view=browser&library=original-video&lang=en')
+  await page.getByRole('button', { name: 'original.mp4 · Video', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: 'original.mp4' })
+  await expect(dialog.getByRole('img')).toBeVisible()
+  const original = '/original?mode=stream&include_location=true'
+  expect([...requested].some((url) => url.endsWith(original))).toBe(false)
+  await expect(dialog.getByRole('combobox', { name: 'Video quality' })).toHaveCount(0)
+  const partial = page.waitForResponse((response) => response.url().endsWith(original))
+  await dialog.getByRole('button', { name: 'Play video' }).click()
+  const response = await partial
+  expect(response.status()).toBe(206)
+  expect(response.headers()['content-range']).toMatch(/^bytes \d+-\d+\/\d+$/)
+  const video = dialog.locator('video')
+  await expect.poll(() => video.evaluate((player: HTMLVideoElement) => player.currentTime))
+    .toBeGreaterThan(0)
+  await video.evaluate((player: HTMLVideoElement) => { player.pause(); player.currentTime = 4 })
+  await expect.poll(() => video.evaluate((player: HTMLVideoElement) => [player.currentTime, player.seeking]))
+    .toEqual([4, false])
+  expect([...requested].filter((url) => /\/hls\/|\/media\/video-/.test(url))).toEqual([])
+})
+
+test('switches proxy quality when original playback is unavailable', async ({ page, request }, info) => {
   test.setTimeout(60_000)
   await request.post('/api/libraries/insights/scans')
   await expect.poll(async () => {
@@ -116,12 +146,14 @@ test('prepares a video from its poster and switches proxy quality', async ({ pag
   }, { timeout: 15_000 }).toBe('done')
   await page.route('**/api/libraries/insights/insights/assets/*/video', (route) =>
     route.fulfill({ json: { video: { data: { highlights: [{ start: 2.5, end: 4 }] } } } }))
+  await page.route('**/original?mode=stream&include_location=true', (route) => route.abort())
   await page.goto('/?view=browser&library=insights&lang=en')
   await page.getByRole('button', { name: 'walk.mov · Video', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: 'walk.mov' })
   await expect(dialog.getByRole('img')).toBeVisible()
-  const firstSegment = page.waitForResponse((response) => response.url().includes('/stream-360-0.ts') && response.ok())
   await dialog.getByRole('button', { name: 'Play video' }).click()
+  const firstSegment = page.waitForResponse((response) => response.url().includes('/stream-360-0.ts') && response.ok())
+  await dialog.getByRole('button', { name: 'Play compatibility version' }).click()
   await firstSegment
   const video = dialog.locator('video')
   await expect(video).toBeVisible()
