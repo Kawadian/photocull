@@ -6,11 +6,14 @@ import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, suppress
+from functools import partial
 from pathlib import Path
+from threading import Event
 
 from photocull.config import Settings
 from photocull.db import derivatives as queue
 from photocull.db import write
+from photocull.db.playback import expire_playback
 from photocull.media.artifacts import (
     open_artifact,
     open_regular,
@@ -29,6 +32,7 @@ from photocull.media.derivatives import (
     recipe,
 )
 from photocull.media.walk import MediaJail, SourceChanged, open_directory, source_key
+from photocull.worker.video_capacity import MAX_CONVERSIONS, video_capacity
 
 LOG = logging.getLogger(__name__)
 MIB = 1024 * 1024
@@ -166,7 +170,9 @@ class Derivatives:
         self.catalogs = {worker.state.name: worker.db for worker in workers}
         self.enabled = settings.derivatives.enabled and bool(self.catalogs)
         self.recipe = recipe(settings.derivatives)
-        self.pending: tuple[str, list[queue.DerivativeJob], Future] | None = None
+        self.pending: dict[Future, tuple[str, list[queue.DerivativeJob], Event]] = {}
+        self.capacity = 1
+        self.next_capacity_check = 0.0
         self.next_maintenance = 0.0
         self.next_warmup = 0.0
         self.cursor = 0
@@ -182,7 +188,7 @@ class Derivatives:
         LOG.info("Derivative worker recipe: %s", advertised)
         if self.enabled:
             self.pool = stack.enter_context(
-                ThreadPoolExecutor(max_workers=1, initializer=os.nice, initargs=(8,))
+                ThreadPoolExecutor(max_workers=MAX_CONVERSIONS, initializer=os.nice, initargs=(8,))
             )
             for name, db in self.catalogs.items():
                 for entry in queue.recover_files(db):
@@ -207,12 +213,13 @@ class Derivatives:
                                 prune_artifacts(directory / shard, ".video-*")
         self.stop = stop
 
-    def _pulse(self) -> None:
-        if self.stop.is_set():
-            raise InterruptedError("Worker stopping")
+    def _pulse(self, interrupt: Event) -> None:
+        if self.stop.is_set() or interrupt.is_set():
+            raise InterruptedError("Derivative interrupted")
 
-    def _maintain(self) -> None:
+    def _maintain(self, now: float) -> None:
         for db in self.catalogs.values():
+            expire_playback(db, now)
             queue.discard_stale_requests(db, self.recipe)
         self._trim()
 
@@ -314,15 +321,15 @@ class Derivatives:
         self.next_warmup = now + 15
         return False
 
-    def step(self, *, available: bool, idle: bool) -> bool:
+    def step(self, *, available: bool, idle: bool, playback_only: bool = False) -> bool:
         if not self.enabled:
             return False
         now = time.time()
-        if self.pending:
-            name, jobs, future = self.pending
+        finished = False
+        for future in tuple(self.pending):
             if not future.done():
-                return False
-            self.pending = None
+                continue
+            name, jobs, interrupt = self.pending.pop(future)
             try:
                 sizes, blurhash = future.result()
             except Exception as error:
@@ -330,21 +337,55 @@ class Derivatives:
                     "Derivative generation failed for %s/%s: %s", name, jobs[0].asset_id, error
                 )
                 sizes, blurhash = {}, None
-            queue.finish_files(self.catalogs[name], jobs, sizes, blurhash, now)
+            if interrupt.is_set() and not sizes:
+                queue.requeue_interrupted_video(self.catalogs[name], jobs[0], now)
+            else:
+                queue.finish_files(self.catalogs[name], jobs, sizes, blurhash, now)
+            finished = True
+        if finished:
             self._trim()
         if not available:
             return False
         if now >= self.next_maintenance:
-            self._maintain()
+            self._maintain(now)
             self.next_maintenance = now + 30
+        if now >= self.next_capacity_check:
+            self.capacity = video_capacity()
+            self.next_capacity_check = now + 5
+        capacity = self.capacity if idle else 1
+        if len(self.pending) >= capacity:
+            for name, jobs, interrupt in self.pending.values():
+                job = jobs[0]
+                if (
+                    job.variant.endswith(".mp4")
+                    and not interrupt.is_set()
+                    and queue.can_interrupt_video(self.catalogs[name], job, now)
+                    and any(
+                        queue.playback_waiting(db, self.recipe, now)
+                        for db in self.catalogs.values()
+                    )
+                ):
+                    interrupt.set()
+                    break
+            return False
         names = tuple(self.catalogs)
-        for priority in (1, 0) if idle else (1,):
+        choices: list[queue.JobGroup] = ["playback"]
+        if not playback_only:
+            choices.append("requested")
+        if idle and not playback_only:
+            choices.extend(("lookahead", "background"))
+        for group in choices:
             for offset in range(len(names)):
+                if len(self.pending) >= (capacity if group == "playback" else 1):
+                    break
                 index = (self.cursor + offset) % len(names)
                 name = names[index]
-                if jobs := queue.claim_files(self.catalogs[name], self.recipe, priority):
+                if jobs := queue.claim_files(self.catalogs[name], self.recipe, group, now):
                     self.cursor = (index + 1) % len(names)
-                    future = self.pool.submit(_generate, self.settings, name, jobs, self._pulse)
-                    self.pending = (name, jobs, future)
+                    interrupt = Event()
+                    future = self.pool.submit(
+                        _generate, self.settings, name, jobs, partial(self._pulse, interrupt)
+                    )
+                    self.pending[future] = (name, jobs, interrupt)
                     return True
-        return idle and self._prewarm(names, now)
+        return idle and not playback_only and not self.pending and self._prewarm(names, now)

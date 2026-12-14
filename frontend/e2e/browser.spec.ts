@@ -122,7 +122,8 @@ test('prepares a video from its poster and switches proxy quality', async ({ pag
   await expect(dialog.getByRole('img')).toBeVisible()
   const firstSegment = page.waitForResponse((response) => response.url().includes('/stream-360-0.ts') && response.ok())
   await dialog.getByRole('button', { name: 'Play video' }).click()
-  await firstSegment
+  const firstPlayback = new URL((await firstSegment).url()).searchParams.get('playback')
+  expect(firstPlayback).toMatch(/^[0-9a-f]{32}\.\d+$/)
   const video = dialog.locator('video')
   await expect(video).toBeVisible()
   await expect.poll(() => video.evaluate((element) => (element as HTMLVideoElement).readyState))
@@ -132,8 +133,13 @@ test('prepares a video from its poster and switches proxy quality', async ({ pag
   await expect.poll(() => video.evaluate((element) => (element as HTMLVideoElement).currentTime)).toBeCloseTo(2.5)
   await page.screenshot({ path: info.outputPath('desktop-video.png') })
   const highSegment = page.waitForResponse((response) => response.url().includes('/stream-720-0.ts') && response.ok())
+  const stop = page.waitForResponse((response) => response.url().endsWith('/playback/' + firstPlayback)
+    && response.request().method() === 'DELETE' && response.ok())
   await dialog.getByRole('combobox', { name: 'Video quality' }).selectOption('720')
-  await highSegment
+  await stop
+  const nextPlayback = new URL((await highSegment).url()).searchParams.get('playback')
+  expect(nextPlayback?.split('.')[0]).toBe(firstPlayback?.split('.')[0])
+  expect(nextPlayback).not.toBe(firstPlayback)
   await expect.poll(() => video.evaluate((element) => (element as HTMLVideoElement).currentTime)).toBeCloseTo(2.5)
   await video.evaluate((element) => (element as HTMLVideoElement).play())
   await expect.poll(() => video.evaluate((element) => (element as HTMLVideoElement).currentTime))

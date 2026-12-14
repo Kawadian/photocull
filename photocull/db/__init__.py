@@ -38,6 +38,7 @@ MIGRATIONS = (
     "0028_unassigned_faces.sql",
     "0029_export_skips.sql",
     "0030_decision_providers.sql",
+    "0031_playback_sessions.sql",
 )
 BUSY_TIMEOUT_MS = 10_000
 

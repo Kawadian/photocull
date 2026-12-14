@@ -71,11 +71,11 @@ def find_variant(name: str) -> Variant | None:
     return None
 
 
-def playlist(name: str, duration: float) -> str | None:
+def playlist(name: str, duration: float, suffix: str = "") -> str | None:
     lines = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-INDEPENDENT-SEGMENTS"]
     if name == "master.m3u8":
         for height, bandwidth in STREAM_BANDWIDTH.items():
-            lines.extend([f"#EXT-X-STREAM-INF:BANDWIDTH={bandwidth}", f"{height}.m3u8"])
+            lines.extend([f"#EXT-X-STREAM-INF:BANDWIDTH={bandwidth}", f"{height}.m3u8{suffix}"])
     else:
         quality = name.removesuffix(".m3u8")
         if name != quality + ".m3u8" or quality not in {"360", "480", "720"}:
@@ -83,7 +83,7 @@ def playlist(name: str, duration: float) -> str | None:
         lines.extend([f"#EXT-X-TARGETDURATION:{SEGMENT_SECONDS}", "#EXT-X-PLAYLIST-TYPE:VOD"])
         for index in range(segment_count(duration)):
             length = min(SEGMENT_SECONDS, duration - index * SEGMENT_SECONDS)
-            lines.extend([f"#EXTINF:{length:.6f},", f"stream-{quality}-{index}.ts"])
+            lines.extend([f"#EXTINF:{length:.6f},", f"stream-{quality}-{index}.ts{suffix}"])
         lines.append("#EXT-X-ENDLIST")
     return "\n".join(lines) + "\n"
 
