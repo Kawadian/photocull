@@ -29,6 +29,7 @@ from photocull.media.derivatives import (
     recipe,
 )
 from photocull.media.walk import MediaJail, SourceChanged, open_directory, source_key
+from photocull.worker.video_capacity import MAX_CONVERSIONS, video_capacity
 
 LOG = logging.getLogger(__name__)
 MIB = 1024 * 1024
@@ -166,7 +167,9 @@ class Derivatives:
         self.catalogs = {worker.state.name: worker.db for worker in workers}
         self.enabled = settings.derivatives.enabled and bool(self.catalogs)
         self.recipe = recipe(settings.derivatives)
-        self.pending: tuple[str, list[queue.DerivativeJob], Future] | None = None
+        self.pending: dict[Future, tuple[str, list[queue.DerivativeJob]]] = {}
+        self.capacity = 1
+        self.next_capacity_check = 0.0
         self.next_maintenance = 0.0
         self.next_warmup = 0.0
         self.cursor = 0
@@ -182,7 +185,7 @@ class Derivatives:
         LOG.info("Derivative worker recipe: %s", advertised)
         if self.enabled:
             self.pool = stack.enter_context(
-                ThreadPoolExecutor(max_workers=1, initializer=os.nice, initargs=(8,))
+                ThreadPoolExecutor(max_workers=MAX_CONVERSIONS, initializer=os.nice, initargs=(8,))
             )
             for name, db in self.catalogs.items():
                 for entry in queue.recover_files(db):
@@ -318,11 +321,11 @@ class Derivatives:
         if not self.enabled:
             return False
         now = time.time()
-        if self.pending:
-            name, jobs, future = self.pending
+        finished = False
+        for future in tuple(self.pending):
             if not future.done():
-                return False
-            self.pending = None
+                continue
+            name, jobs = self.pending.pop(future)
             try:
                 sizes, blurhash = future.result()
             except Exception as error:
@@ -331,20 +334,35 @@ class Derivatives:
                 )
                 sizes, blurhash = {}, None
             queue.finish_files(self.catalogs[name], jobs, sizes, blurhash, now)
+            finished = True
+        if finished:
             self._trim()
         if not available:
             return False
         if now >= self.next_maintenance:
             self._maintain()
             self.next_maintenance = now + 30
+        if now >= self.next_capacity_check:
+            self.capacity = video_capacity()
+            self.next_capacity_check = now + 5
+        capacity = self.capacity if idle else 1
+        if len(self.pending) >= capacity:
+            return False
         names = tuple(self.catalogs)
-        for priority in (1, 0) if idle else (1,):
+        choices = [(1, True), (1, False)]
+        if idle:
+            choices.append((0, False))
+        for priority, segments in choices:
             for offset in range(len(names)):
+                if len(self.pending) >= (capacity if segments else 1):
+                    break
                 index = (self.cursor + offset) % len(names)
                 name = names[index]
-                if jobs := queue.claim_files(self.catalogs[name], self.recipe, priority):
+                if jobs := queue.claim_files(
+                    self.catalogs[name], self.recipe, priority, segments=segments
+                ):
                     self.cursor = (index + 1) % len(names)
                     future = self.pool.submit(_generate, self.settings, name, jobs, self._pulse)
-                    self.pending = (name, jobs, future)
+                    self.pending[future] = (name, jobs)
                     return True
-        return idle and self._prewarm(names, now)
+        return idle and not self.pending and self._prewarm(names, now)

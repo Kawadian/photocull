@@ -27,10 +27,30 @@ from photocull.media.images import register_heif
 from photocull.media.walk import source_key
 from photocull.worker import derivatives as encoder
 from photocull.worker.derivatives import Derivatives, _generate
+from photocull.worker.video_capacity import video_capacity
 from tests.archive_fixtures import synthetic_dng
 from tests.worker_harness import start_worker, wait_for
 
 BASE = "/api/libraries/photos"
+
+
+def test_video_capacity_honors_parent_quota_and_affinity(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "photocull.worker.video_capacity.os.sched_getaffinity", lambda _: set(range(12))
+    )
+    root = tmp_path / "cgroups"
+    child = root / "container" / "worker"
+    child.mkdir(parents=True)
+    (child / "cpu.max").write_text("800000 100000\n")
+    parent_quota = child.parent / "cpu.max"
+    parent_quota.write_text("200000 100000\n")
+    membership = tmp_path / "membership"
+    membership.write_text("0::/container/worker\n")
+    assert video_capacity(root, membership) == 1
+    parent_quota.write_text("600000 100000\n")
+    assert video_capacity(root, membership) == 3
+    monkeypatch.setattr("photocull.worker.video_capacity.os.sched_getaffinity", lambda _: {0, 2})
+    assert video_capacity(root, membership) == 1
 
 
 def settings_for(tmp_path, **options):

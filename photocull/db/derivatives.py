@@ -73,18 +73,21 @@ def request_file(
         return "pending"
 
 
-def claim_files(db: sqlite3.Connection, recipe: str, priority: int) -> list[DerivativeJob]:
+def claim_files(
+    db: sqlite3.Connection, recipe: str, priority: int, *, segments: bool
+) -> list[DerivativeJob]:
     sql = """
         SELECT f.asset_id, a.path, a.kind, a.source_key, f.version, f.variant, f.priority
         FROM derivative_files AS f JOIN assets AS a ON a.id = f.asset_id
         WHERE f.status = 'pending' AND f.priority = ? AND a.active = 1
-          AND f.version = a.content_hash || '-' || ?
+          AND f.version = a.content_hash || '-' || ? AND (f.variant LIKE '%.ts') = ?
         ORDER BY f.requested_at
     """
-    if db.execute(sql + "LIMIT 1", (priority, recipe)).fetchone() is None:
+    args = (priority, recipe, segments)
+    if db.execute(sql + "LIMIT 1", args).fetchone() is None:
         return []
     with write(db):
-        first = db.execute(sql + "LIMIT 1", (priority, recipe)).fetchone()
+        first = db.execute(sql + "LIMIT 1", args).fetchone()
         if first is None:
             return []
         rows = [first]
