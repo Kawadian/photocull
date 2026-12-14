@@ -347,6 +347,7 @@ class LibraryWorker:
         service_search: Callable[[], bool] | None = None,
         *,
         advance_scan: bool = True,
+        service_playback: Callable[[], None] | None = None,
     ) -> bool:
         self.pulse()
         ml = self.ml if self.settings.ml.enabled else None
@@ -358,6 +359,8 @@ class LibraryWorker:
             self.pulse()
             if poll_search and poll_search():
                 searched = True
+            if service_playback:
+                service_playback()
 
         # Serve a short FIFO burst before letting background work make progress.
         for _ in range(4):
@@ -520,6 +523,14 @@ def run(
             scans: dict[str, Future[None]] = {}
             scan_cursor = 0
             stage_cursor = 0
+            next_playback_check = 0.0
+
+            def service_playback() -> None:
+                nonlocal next_playback_check
+                now = time.monotonic()
+                if not scans and now >= next_playback_check:
+                    next_playback_check = now + 0.25
+                    derivatives.step(available=True, idle=False, playback_only=True)
 
             def watch_pulse() -> None:
                 pulse()
@@ -582,7 +593,13 @@ def run(
                         if not config.scan_overlap:
                             break
                         continue
-                    if worker.step(pool, heartbeat, poll_search, advance_scan=False):
+                    if worker.step(
+                        pool,
+                        heartbeat,
+                        poll_search,
+                        advance_scan=False,
+                        service_playback=service_playback,
+                    ):
                         stage_cursor = (index + 1) % len(workers)
                         busy = True
                         break

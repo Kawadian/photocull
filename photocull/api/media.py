@@ -14,14 +14,22 @@ from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from threading import Lock
 from typing import Annotated, Literal
+from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi import Path as RoutePath
 from fastapi.responses import FileResponse, JSONResponse, Response
 
 from photocull.config import Settings
 from photocull.db import connect
 from photocull.db.derivatives import cache_status, request_file, touch_files
+from photocull.db.playback import (
+    Playback,
+    end_playback,
+    is_current,
+    release_playback,
+    request_playback,
+)
 from photocull.db.search import HEARTBEAT_TIMEOUT
 from photocull.media.artifacts import open_artifact
 from photocull.media.derivatives import (
@@ -41,6 +49,8 @@ from photocull.media.walk import MediaJail, OutsideLibrary, open_directory, sour
 
 Id = Annotated[int, RoutePath(gt=0, le=2**63 - 1)]
 Version = Annotated[str, RoutePath(pattern=VERSION_PATTERN)]
+PLAYBACK_PATTERN = r"^[0-9a-f]{32}\.[1-9][0-9]{0,9}$"
+PlaybackQuery = Annotated[str, Query(pattern=PLAYBACK_PATTERN)]
 LOG = logging.getLogger(__name__)
 MAX_PENDING_TOUCHES = 8192
 IMMUTABLE = "private, max-age=31536000, immutable"
@@ -243,10 +253,29 @@ def mount_media(settings: Settings, library_path, hits: CacheAccess) -> APIRoute
         *,
         delivery: bool = False,
         filename: str | None = None,
+        playback: Playback | None = None,
+        waiter: str | None = None,
+        next_variant: Variant | None = None,
     ):
         name = variant.name
         entry = cache_status(db, asset_id, name, version)
         target = derivative_path(settings, library, asset_id, variant, version)
+
+        def schedule_playback(missing: Variant | None) -> str:
+            assert playback is not None
+            if waiter is None:
+                return "pending" if is_current(db, playback) else "closed"
+            return request_playback(
+                db,
+                playback,
+                waiter,
+                asset_id,
+                version,
+                time.time(),
+                variant=missing,
+                next_variant=next_variant,
+            )
+
         if entry and entry["status"] == "ready":
             if delivery and cached_info(target) is not None:
                 hits.touch(path, asset_id, name, version)
@@ -268,6 +297,13 @@ def mount_media(settings: Settings, library_path, hits: CacheAccess) -> APIRoute
                 if response := derivative_response(
                     request, target, variant.mime, f'"{version}-{name}"', redirect
                 ):
+                    if playback and waiter is not None:
+                        try:
+                            if schedule_playback(None) == "closed":
+                                raise HTTPException(410, "Playback ended")
+                        except sqlite3.OperationalError as error:
+                            if error.sqlite_errorcode != sqlite3.SQLITE_BUSY:
+                                raise
                     hits.touch(path, asset_id, name, version)
                     return response
         worker = worker_recipe(db, path)
@@ -278,18 +314,31 @@ def mount_media(settings: Settings, library_path, hits: CacheAccess) -> APIRoute
                 status_code=503,
                 headers={"Cache-Control": NO_STORE, "Retry-After": "5"},
             )
-        if entry and (
-            entry["status"] == "running"
-            or (entry["status"] == "pending" and entry["priority"] == 1)
-        ):
-            status = "pending"
-        else:
-            try:
-                status = request_file(db, asset_id, variant, version, time.time())
-            except sqlite3.OperationalError as error:
-                if error.sqlite_errorcode != sqlite3.SQLITE_BUSY:
-                    raise
-                status = "busy"
+        priority = 0 if delivery and variant.mime == "video/mp4" else 1
+        try:
+            if playback and (waiter is not None or not entry or entry["status"] != "error"):
+                status = schedule_playback(variant)
+            elif playback:
+                status = "error"
+            elif (
+                entry
+                and not entry["transient"]
+                and (
+                    entry["status"] == "running"
+                    or (entry["status"] == "pending" and entry["priority"] >= priority)
+                )
+            ):
+                status = "pending"
+            else:
+                status = request_file(
+                    db, asset_id, variant, version, time.time(), priority=priority
+                )
+        except sqlite3.OperationalError as error:
+            if error.sqlite_errorcode != sqlite3.SQLITE_BUSY:
+                raise
+            status = "busy"
+        if status == "closed":
+            raise HTTPException(410, "Playback ended")
         code, delay = {"pending": (202, "2"), "busy": (503, "5"), "error": (409, "300")}[status]
         return JSONResponse(
             {"status": status},
@@ -298,7 +347,14 @@ def mount_media(settings: Settings, library_path, hits: CacheAccess) -> APIRoute
         )
 
     @router.api_route(base + "/media/{name}/{version}", methods=["GET", "HEAD"])
-    def derivative(request: Request, library: str, asset_id: Id, name: str, version: Version):
+    def derivative(
+        request: Request,
+        library: str,
+        asset_id: Id,
+        name: str,
+        version: Version,
+        playback: PlaybackQuery | None = None,
+    ):
         path = library_path(library)
         variant = VARIANTS.get(name)
         if not config.enabled or variant is None or variant.include_location:
@@ -307,41 +363,96 @@ def mount_media(settings: Settings, library_path, hits: CacheAccess) -> APIRoute
             row = asset_for_media(db, asset_id, version)
             if variant.mime == "video/mp4" and row["kind"] != "video":
                 raise HTTPException(404, "Derivative unavailable")
+            if playback is not None and variant.mime == "video/mp4":
+                return serve(
+                    request,
+                    db,
+                    path,
+                    library,
+                    asset_id,
+                    variant,
+                    version,
+                    playback=Playback.parse(playback),
+                    waiter="file",
+                )
             return serve(request, db, path, library, asset_id, variant, version)
 
-    @router.get(base + "/hls/{version}/{name}")
-    async def stream(request: Request, library: str, asset_id: Id, version: Version, name: str):
-        path = library_path(library)
+    @router.delete("/api/libraries/{library}/playback/{token}", status_code=204)
+    def stop_playback(library: str, token: Annotated[str, RoutePath(pattern=PLAYBACK_PATTERN)]):
+        with connect(library_path(library), timeout_ms=500) as db:
+            end_playback(db, Playback.parse(token), time.time())
+        return Response(status_code=204, headers={"Cache-Control": NO_STORE})
 
-        def read():
+    @router.get(base + "/hls/{version}/{name}")
+    async def stream(
+        request: Request,
+        library: str,
+        asset_id: Id,
+        version: Version,
+        name: str,
+        playback: PlaybackQuery | None = None,
+    ):
+        path = library_path(library)
+        session = Playback.parse(playback) if playback else None
+        waiter = uuid4().hex if session and name.endswith(".ts") else None
+
+        def read(initial: bool):
             with connect(path, timeout_ms=500) as db:
                 row = asset_for_media(db, asset_id, version)
                 count = segment_count(row["duration"])
                 if not config.enabled or row["kind"] != "video" or not count:
                     raise HTTPException(404, "Stream unavailable")
-                if name.endswith(".m3u8") and (body := playlist(name, row["duration"])):
+                suffix = f"?playback={playback}" if session else ""
+                if name.endswith(".m3u8") and (body := playlist(name, row["duration"], suffix)):
                     return Response(
                         body,
                         media_type="application/vnd.apple.mpegurl",
-                        headers={"Cache-Control": IMMUTABLE},
+                        headers={"Cache-Control": NO_STORE if session else IMMUTABLE},
                     )
                 variant = find_variant(name)
                 if variant is None or variant.segment is None or variant.segment >= count:
                     raise HTTPException(404, "Unknown video segment")
-                return serve(request, db, path, library, asset_id, variant, version)
+                next_variant = None
+                if waiter and initial and variant.segment + 1 < count:
+                    next_variant = find_variant(f"stream-{variant.edge}-{variant.segment + 1}.ts")
+                return serve(
+                    request,
+                    db,
+                    path,
+                    library,
+                    asset_id,
+                    variant,
+                    version,
+                    playback=session,
+                    waiter=waiter if initial else None,
+                    next_variant=next_variant,
+                )
+
+        def release():
+            assert session is not None and waiter is not None
+            with connect(path, timeout_ms=500) as db:
+                try:
+                    release_playback(db, session, waiter, time.time())
+                except sqlite3.OperationalError as error:
+                    if error.sqlite_errorcode != sqlite3.SQLITE_BUSY:
+                        raise
 
         # Native HLS players require a playable segment rather than the queue's 202 JSON.
         # Leave DB connections and the thread pool free while the worker encodes.
         deadline = time.monotonic() + 30
-        while True:
-            response = await asyncio.to_thread(read)
-            if response.status_code != 202:
-                return response
-            if time.monotonic() >= deadline or await request.is_disconnected():
-                return Response(
-                    status_code=503, headers={"Retry-After": "2", "Cache-Control": NO_STORE}
-                )
-            await asyncio.sleep(0.35)
+        try:
+            response = await asyncio.to_thread(read, True)
+            while response.status_code == 202:
+                if time.monotonic() >= deadline or await request.is_disconnected():
+                    return Response(
+                        status_code=503, headers={"Retry-After": "2", "Cache-Control": NO_STORE}
+                    )
+                await asyncio.sleep(0.35)
+                response = await asyncio.to_thread(read, False)
+            return response
+        finally:
+            if waiter is not None:
+                await asyncio.to_thread(release)
 
     @router.api_route(base + "/delivery/{version}", methods=["GET", "HEAD"])
     def deliver(

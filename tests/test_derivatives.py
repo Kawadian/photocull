@@ -19,10 +19,11 @@ from photocull.api import create_app
 from photocull.api.media import CacheAccess
 from photocull.config import DerivativeSettings, Library, ServerSettings, Settings, load_settings
 from photocull.db import connect, initialize, write
-from photocull.db.derivatives import DerivativeJob
+from photocull.db.derivatives import DerivativeJob, claim_files, request_file
+from photocull.db.playback import Playback, end_playback, expire_playback, request_playback
 from photocull.media.cache import cache_path
 from photocull.media.color import DISPLAY_P3, SRGB
-from photocull.media.derivatives import VARIANTS, derivative_path, recipe
+from photocull.media.derivatives import VARIANTS, derivative_path, find_variant, recipe
 from photocull.media.images import register_heif
 from photocull.media.walk import source_key
 from photocull.worker import derivatives as encoder
@@ -53,6 +54,49 @@ def test_video_capacity_honors_parent_quota_and_affinity(tmp_path, monkeypatch):
     assert video_capacity(root, membership) == 1
 
 
+def test_playback_prioritizes_current_segments_and_keeps_other_viewers_work(tmp_path):
+    path = tmp_path / "index.db"
+    initialize(path)
+    encoding = recipe(DerivativeSettings())
+    version = "a" * 64 + "-" + encoding
+    old, new, other = Playback("tab1", 1), Playback("tab1", 2), Playback("tab2", 1)
+    first, next_, seek = [find_variant(f"stream-360-{index}.ts") for index in (0, 1, 4)]
+    with connect(path) as db:
+        db.execute("INSERT INTO scan_requests(id,status,created_at) VALUES(1,'done',0)")
+        db.execute(
+            """INSERT INTO assets(id,path,folder,kind,size,mtime_ns,content_hash,scan_id,day)
+               VALUES (1,'clip.mp4','','video',0,0,?,1,'2025-01-01')""",
+            ("a" * 64,),
+        )
+        background = VARIANTS["video-720.mp4"]
+        request_file(db, 1, background, version, 1, priority=0)
+        request_playback(db, old, "a", 1, version, 2, variant=first, next_variant=next_)
+        request_playback(db, other, "b", 1, version, 3, variant=first, next_variant=None)
+        request_playback(db, new, "c", 1, version, 4, variant=seek, next_variant=None)
+        end_playback(db, old, 5)
+        assert (
+            request_playback(db, old, "late", 1, version, 6, variant=next_, next_variant=None)
+            == "closed"
+        )
+        assert {row[0] for row in db.execute("SELECT variant FROM derivative_files")} == {
+            background.name,
+            first.name,
+            seek.name,
+        }
+        assert [job.variant for job in claim_files(db, encoding, "playback", 6)] == [first.name]
+        assert [job.variant for job in claim_files(db, encoding, "playback", 6)] == [seek.name]
+        request_playback(db, new, "file", 1, version, 7, variant=background, next_variant=None)
+        assert [job.variant for job in claim_files(db, encoding, "requested", 7)] == [
+            background.name
+        ]
+        request_playback(db, new, "d", 1, version, 8, variant=next_, next_variant=None)
+        expire_playback(db, 49)
+        assert (
+            db.execute("SELECT 1 FROM derivative_files WHERE variant = ?", (next_.name,)).fetchone()
+            is None
+        )
+
+
 def settings_for(tmp_path, **options):
     photos = tmp_path / "photos"
     photos.mkdir()
@@ -63,6 +107,65 @@ def settings_for(tmp_path, **options):
             hot_dir=tmp_path / "ssd-cache", large_dir=tmp_path / "hdd-cache", prewarm=0, **options
         ),
     )
+
+
+def test_playback_interrupts_a_background_mp4_and_requeues_it(tmp_path, monkeypatch):
+    settings = settings_for(tmp_path)
+    state = settings.library_state("photos")
+    path = state / "index.db"
+    initialize(path)
+    version = "a" * 64 + "-" + recipe(settings.derivatives)
+    started = Event()
+    stop = Event()
+
+    def generate(_settings, _library, jobs, pulse):
+        variant = jobs[0].variant
+        if variant.endswith(".ts"):
+            return {variant: 10}, None
+        started.set()
+        try:
+            while not stop.wait(0.01):
+                pulse()
+        except InterruptedError:
+            return {}, None
+        return {}, None
+
+    monkeypatch.setattr(encoder, "video_capacity", lambda: 1)
+    monkeypatch.setattr(encoder, "_generate", generate)
+    with connect(path) as db, ExitStack() as stack:
+        db.execute("INSERT INTO scan_requests(id,status,created_at) VALUES(1,'done',0)")
+        db.execute(
+            """INSERT INTO assets(id,path,folder,kind,size,mtime_ns,content_hash,scan_id,day)
+               VALUES (1,'clip.mp4','','video',0,0,?,1,'2025-01-01')""",
+            ("a" * 64,),
+        )
+        cache = Derivatives(settings, [SimpleNamespace(db=db, state=state)], stack, stop)
+        stack.callback(stop.set)
+        request_file(db, 1, VARIANTS["video-720.mp4"], version, time.time(), priority=0)
+        assert cache.step(available=True, idle=True)
+        assert started.wait(2)
+        background_future = next(iter(cache.pending))
+        segment = find_variant("stream-360-0.ts")
+        request_playback(
+            db,
+            Playback("tab", 1),
+            "segment",
+            1,
+            version,
+            time.time(),
+            variant=segment,
+            next_variant=None,
+        )
+        cache.step(available=True, idle=False, playback_only=True)
+        background_future.result(timeout=2)
+        assert cache.step(available=True, idle=False, playback_only=True)
+        segment_future = next(iter(cache.pending))
+        assert segment_future.result(timeout=2) == ({segment.name: 10}, None)
+        assert tuple(
+            db.execute(
+                "SELECT status, attempts FROM derivative_files WHERE variant = 'video-720.mp4'"
+            ).fetchone()
+        ) == ("pending", 0)
 
 
 def source_jpeg(path):
@@ -661,4 +764,13 @@ def test_on_demand_stream_can_seek_before_encoding_the_start(tmp_path):
                     "SELECT variant FROM derivative_files WHERE asset_id=?", (asset["id"],)
                 )
             ] == ["stream-360-2.ts"]
+        token = "a" * 32 + ".1"
+        tagged_master = client.get(base + "/master.m3u8?playback=" + token)
+        assert tagged_master.headers["Cache-Control"] == "private, no-store"
+        assert "360.m3u8?playback=" + token in tagged_master.text
+        tagged_media = client.get(base + "/360.m3u8?playback=" + token)
+        assert "stream-360-3.ts?playback=" + token in tagged_media.text
+        assert client.get(base + "/stream-360-3.ts?playback=" + token).status_code == 200
+        assert client.delete(BASE + "/playback/" + token).status_code == 204
+        assert client.get(base + "/stream-360-0.ts?playback=" + token).status_code == 410
     assert source.read_bytes() == original
